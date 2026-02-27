@@ -1,0 +1,42 @@
+samples_tsv: workflow/samples.tsv
+
+testing: false
+
+references:
+  human_fasta: ref/GRCh38.fa
+  kraken_db: ref/kraken_db
+  
+bracken:
+  kmer_size: 35
+  read_length: 150
+  level: S
+  threshold: 10
+  
+resources:
+  fastqc:
+    threads: 2
+    mem_mb: 4000
+  fastp:
+    threads: 4
+    mem_mb: 8000
+  bowtie2_build:
+    threads: 4
+    mem_mb: 16000
+  remove_host:
+    threads: 4
+    mem_mb: 16000
+  kraken2-build:
+    threads: 1
+    mem_mb: 32000
+  kraken2:
+    threads: 8
+    mem_mb: 32000
+  bracken:
+    threads: 4
+    mem_mb: 8000
+  aggregate:
+    threads: 1
+    mem_mb: 8000
+  multiqc:
+    threads: 1
+    mem_mb: 2000

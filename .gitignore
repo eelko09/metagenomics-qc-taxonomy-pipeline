@@ -1,0 +1,32 @@
+# OS/editor
+.DS_Store
+.vscode/
+.idea/
+
+# Snakemake
+.snakemake/
+**/.snakemake/
+
+# Conda caches
+.conda/
+conda-bld/
+
+# Runtime artifacts (do not commit large/generated data)
+/data/
+/ref/
+/results/
+/logs/
+/tests/results/
+/tests/logs/
+/tests/ref/test_kraken_db copy/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# Benchmarks and temp
+benchmarks/
+*.tmp
+*.log.tmp

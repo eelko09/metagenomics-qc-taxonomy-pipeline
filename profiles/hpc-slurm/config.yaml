@@ -1,0 +1,19 @@
+# Snakemake SLURM profile
+# Adjust account/partition to your cluster.
+executor: slurm
+jobs: 100
+use-conda: true
+printshellcmds: true
+rerun-incomplete: true
+keep-going: true
+latency-wait: 90
+max-jobs-per-second: 5
+max-status-checks-per-second: 5
+show-failed-logs: true
+
+# Optional SLURM defaults (override per command or site policy).
+default-resources:
+  - mem_mb=4000
+  - runtime=240
+  - slurm_account=CHANGE_ME
+  - slurm_partition=CHANGE_ME

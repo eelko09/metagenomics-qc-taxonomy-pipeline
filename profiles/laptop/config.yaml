@@ -1,0 +1,12 @@
+# Snakemake local/laptop profile
+cores: 4
+use-conda: true
+printshellcmds: true
+rerun-incomplete: true
+keep-going: true
+latency-wait: 30
+
+# Reproducibility and noise control
+show-failed-logs: true
+conda-frontend: conda
+conda-prefix: /tmp/snakemake-conda

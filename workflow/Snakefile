@@ -1,0 +1,510 @@
+############################################
+# CONFIGURATION
+############################################
+
+import os
+import pandas as pd
+
+# Load pipeline configuration from YAML
+configfile: "workflow/config.yaml"
+
+# Testing mode flag (adjusts paths and skips heavy processing)
+TESTING = config.get("testing", False)
+
+# -------------------------
+# Path roots
+# -------------------------
+if TESTING:
+    DATA_DIR = "tests/data"
+    RESULTS_DIR = "tests/results"
+    LOGS_DIR = "tests/logs"
+    REF_DIR = "tests/ref"
+else:
+    DATA_DIR = "data"
+    RESULTS_DIR = "results"
+    LOGS_DIR = "logs"
+    REF_DIR = "ref"
+
+BENCHMARKS_DIR = os.path.join(RESULTS_DIR, "benchmarks")
+
+# -------------------------
+# Samples table
+# -------------------------
+SAMPLES_TSV = config.get("samples_tsv", "workflow/samples.tsv")
+
+if not os.path.exists(SAMPLES_TSV):
+    raise FileNotFoundError(f"samples.tsv not found: {SAMPLES_TSV}")
+
+SAMPLES = pd.read_csv(SAMPLES_TSV, sep="\t")["sample"].astype(str).tolist()
+
+# -------------------------
+# Reference indexes
+# -------------------------
+BT2_INDEX = os.path.join(REF_DIR, "human_index")
+BT2_EXTS = ["1.bt2", "2.bt2", "3.bt2", "4.bt2", "rev.1.bt2", "rev.2.bt2"]
+KRAKEN_DB = config["references"]["kraken_db"]
+
+############################################
+# FINAL TARGET
+############################################
+
+rule all:
+    """
+    Final pipeline target. Ensures all major outputs exist.
+    """
+    input:
+        # Step 0 — Input validation
+        os.path.join(RESULTS_DIR, "checks", "inputs.ok"),
+        # Pipeline completion flag
+        os.path.join(RESULTS_DIR, "pipeline_complete.txt"),
+        # Logs
+        os.path.join(LOGS_DIR, "tool_versions.txt"),
+        # Raw QC
+        expand(os.path.join(RESULTS_DIR, "qc/{sample}_R1_fastqc.html"), sample=SAMPLES),
+        expand(os.path.join(RESULTS_DIR, "qc/{sample}_R2_fastqc.html"), sample=SAMPLES),
+        # Post-QC MultiQC
+        os.path.join(RESULTS_DIR, "multiqc", "multiqc_report.html"),
+        # Trimmed QC
+        expand(os.path.join(RESULTS_DIR, "qc_trimmed/{sample}_R1_trimmed_fastqc.html"), sample=SAMPLES),
+        expand(os.path.join(RESULTS_DIR, "qc_trimmed/{sample}_R2_trimmed_fastqc.html"), sample=SAMPLES),
+        # Taxonomic profiling
+        expand(os.path.join(RESULTS_DIR, "bracken/{sample}.bracken"), sample=SAMPLES),
+        os.path.join(RESULTS_DIR, "bracken/abundance_matrix_species.tsv")
+
+############################################################
+# STEP - TOOL VERSION LOGGING
+############################################################
+
+rule log_tool_versions:
+    input:
+        qc_env="envs/qc.yaml",
+        fastp_env="envs/fastp.yaml",
+        bracken_env="envs/bracken.yaml",
+        python_env="envs/python.yaml",
+        taxonomy_env="envs/taxonomy.yaml"
+    output:
+        os.path.join(LOGS_DIR, "tool_versions.txt")
+    log:
+        os.path.join(LOGS_DIR, "log_tool_versions.log")
+    threads: 1
+    resources:
+        mem_mb=2000
+    conda: "../envs/taxonomy.yaml"
+    shell:
+        """
+        set -euo pipefail
+        (
+            echo "Pipeline environment specifications"
+            echo "Generated: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            echo
+            echo "[TOOLS]"
+            echo "Bowtie2: $(bowtie2 --version | head -n1 | sed -E 's/.* version ([0-9.]+).*/\\1/')"
+            echo "Kraken2: $(kraken2 --version | head -n1 | sed -E 's/.* ([0-9.]+)$/\\1/')"
+            echo "Python: $( (python3 --version 2>/dev/null || python --version) | awk '{{print $2}}' )"
+            echo
+            echo "[ENV FILES]"
+            for env_file in {input.qc_env} {input.fastp_env} {input.bracken_env} {input.taxonomy_env} {input.python_env}; do
+                echo
+                echo "=== $(basename "$env_file") ==="
+                cat "$env_file"
+            done
+        ) > {output}
+        echo "[INFO] tool_versions finished at $(date)" > {log}
+        """
+
+############################################################
+# STEP 0 — INPUT VALIDATION
+############################################################
+
+rule check_inputs:
+    input:
+        samples=SAMPLES_TSV
+    output:
+        touch(os.path.join(RESULTS_DIR, "checks", "inputs.ok"))
+    threads: 1
+    resources:
+        mem_mb=2000
+    conda: "../envs/python.yaml"
+    log:
+        os.path.join(LOGS_DIR, "check_inputs.log")
+    params:
+        checks_dir=lambda wildcards, output: os.path.dirname(output[0]),
+        data_dir=DATA_DIR
+    shell:
+        """
+        set -euo pipefail
+        mkdir -p {params.checks_dir}
+        python scripts/check_inputs.py --samples {input.samples} --data-dir {params.data_dir} > {log} 2>&1
+        touch {output}
+        """
+
+############################################################
+# STEP 0.1 — BUILD HOST BOWTIE2 INDEX
+############################################################
+
+if TESTING:
+    rule build_host_index:
+        output:
+            idx_files=[f"{BT2_INDEX}.{ext}" for ext in BT2_EXTS]
+        threads: 1
+        resources:
+            mem_mb=1000
+        conda: "../envs/taxonomy.yaml"
+        log: os.path.join(LOGS_DIR, "bowtie2_build.log")
+        message:
+            "TESTING mode: validating prebuilt Bowtie2 index files"
+        shell:
+            """
+            set -euo pipefail
+            for f in {output.idx_files}; do
+                [[ -s "$f" ]] || (echo "[ERROR] Missing prebuilt test index file: $f" >&2; exit 1)
+            done
+            echo "[INFO] TESTING mode host index validation completed" > {log}
+            """
+else:
+    rule build_host_index:
+        input:
+            fasta=config["references"]["human_fasta"]
+        output:
+            idx_files=[f"{BT2_INDEX}.{ext}" for ext in BT2_EXTS]
+        threads: config["resources"]["bowtie2_build"]["threads"]
+        resources:
+            mem_mb=config["resources"]["bowtie2_build"]["mem_mb"]
+        conda: "../envs/taxonomy.yaml"
+        log: os.path.join(LOGS_DIR, "bowtie2_build.log")
+        benchmark: os.path.join(BENCHMARKS_DIR, "bowtie2_build.tsv")
+        params:
+            bt2_dir=os.path.dirname(BT2_INDEX)
+        shell:
+            """
+            set -euo pipefail
+            mkdir -p {params.bt2_dir}
+            bowtie2-build --threads {threads} {input.fasta} {BT2_INDEX} > {log} 2>&1
+            """
+
+############################################################
+# STEP 0.2 — BUILD KRAKEN2 DATABASE
+############################################################
+
+if TESTING:
+    rule build_kraken_db:
+        output:
+            db=directory(KRAKEN_DB)
+        threads: 1
+        resources:
+            mem_mb=1000
+        conda: "../envs/taxonomy.yaml"
+        log: os.path.join(LOGS_DIR, "kraken2_build.log")
+        message:
+            "TESTING mode: validating prebuilt Kraken2 database directory"
+        shell:
+            """
+            set -euo pipefail
+            [[ -d {output.db} ]] || (echo "[ERROR] Missing prebuilt test Kraken2 DB: {output.db}" >&2; exit 1)
+            echo "[INFO] TESTING mode Kraken2 DB validation completed" > {log}
+            """
+else:
+    rule build_kraken_db:
+        output:
+            db=directory(KRAKEN_DB)
+        threads: config["resources"]["kraken2-build"]["threads"]
+        resources:
+            mem_mb=config["resources"]["kraken2-build"]["mem_mb"]
+        conda: "../envs/taxonomy.yaml"
+        log: os.path.join(LOGS_DIR, "kraken2_build.log")
+        benchmark: os.path.join(BENCHMARKS_DIR, "kraken2_build.tsv")
+        shell:
+            """
+            set -euo pipefail
+            echo "[`date '+%Y-%m-%d %H:%M:%S'`] [INFO] Downloading taxonomy" >> {log}
+            kraken2-build --download-taxonomy --use-ftp --db {output.db} >> {log} 2>&1
+            echo "[`date '+%Y-%m-%d %H:%M:%S'`] [INFO] Downloading archaea library" >> {log}
+            kraken2-build --download-library archaea --use-ftp --db {output.db} >> {log} 2>&1
+            #echo "[`date '+%Y-%m-%d %H:%M:%S'`] [INFO] Downloading viral library" >> {log}
+            #kraken2-build --download-library viral --use-ftp --db {output.db} >> {log} 2>&1
+            echo "[`date '+%Y-%m-%d %H:%M:%S'`] [INFO] Building Kraken2 DB" >> {log}
+            kraken2-build --build --threads {threads} --db {output.db} >> {log} 2>&1
+            echo "[`date '+%Y-%m-%d %H:%M:%S'`] [INFO] Kraken2 DB build completed successfully" >> {log}
+            """
+
+############################################################
+# STEP 0.3 — BUILD BRACKEN DATABASE
+############################################################
+
+if TESTING:
+    rule build_bracken_db:
+        output:
+            touch(os.path.join(REF_DIR, "kraken_db_bracken.done"))
+        threads: 1
+        resources:
+            mem_mb=1000
+        conda: "../envs/bracken.yaml"
+        log: os.path.join(LOGS_DIR, "bracken_build.log")
+        message:
+            "TESTING mode: skipping bracken-build"
+        shell:
+            """
+            set -euo pipefail
+            echo "[INFO] TESTING mode: skipping bracken-build" > {log}
+            touch {output}
+            """
+else:
+    rule build_bracken_db:
+        input:
+            db=KRAKEN_DB
+        output:
+            touch(os.path.join(REF_DIR, "kraken_db_bracken.done"))
+        threads: config["resources"]["bracken"]["threads"]
+        resources:
+            mem_mb=config["resources"]["bracken"]["mem_mb"]
+        conda: "../envs/bracken.yaml"
+        log: os.path.join(LOGS_DIR, "bracken_build.log")
+        benchmark: os.path.join(BENCHMARKS_DIR, "bracken_build.tsv")
+        shell:
+            """
+            set -euo pipefail
+            bracken-build -d {input.db} -t {threads} -k {config[bracken][kmer_size]} \
+                -l {config[bracken][read_length]} > {log} 2>&1
+            """
+
+############################################################
+# STEP 1 — RAW READ QC
+############################################################
+
+rule fastqc:
+    input:
+        r1=os.path.join(DATA_DIR, "{sample}_R1.fastq.gz"),
+        r2=os.path.join(DATA_DIR, "{sample}_R2.fastq.gz"),
+        check=os.path.join(RESULTS_DIR, "checks", "inputs.ok")
+    output:
+        r1_html=os.path.join(RESULTS_DIR, "qc/{sample}_R1_fastqc.html"),
+        r2_html=os.path.join(RESULTS_DIR, "qc/{sample}_R2_fastqc.html")
+    threads: config["resources"]["fastqc"]["threads"]
+    resources:
+        mem_mb=config["resources"]["fastqc"]["mem_mb"]
+    conda: "../envs/qc.yaml"
+    log: os.path.join(LOGS_DIR, "fastqc/{sample}.log")
+    shell:
+        """
+        set -euo pipefail
+        fastqc {input.r1} {input.r2} -o $(dirname {output.r1_html}) > {log} 2>&1
+        """
+
+rule multiqc:
+    input:
+        raw_qc_r1=expand(os.path.join(RESULTS_DIR, "qc/{sample}_R1_fastqc.html"), sample=SAMPLES),
+        raw_qc_r2=expand(os.path.join(RESULTS_DIR, "qc/{sample}_R2_fastqc.html"), sample=SAMPLES),
+        trimmed_qc_r1=expand(os.path.join(RESULTS_DIR, "qc_trimmed/{sample}_R1_trimmed_fastqc.html"), sample=SAMPLES),
+        trimmed_qc_r2=expand(os.path.join(RESULTS_DIR, "qc_trimmed/{sample}_R2_trimmed_fastqc.html"), sample=SAMPLES)
+    output:
+        html=os.path.join(RESULTS_DIR, "multiqc", "multiqc_report.html")
+    params:
+        outdir=lambda wildcards, output: os.path.dirname(output.html),
+        qc_dir=lambda wildcards, input: os.path.dirname(input.raw_qc_r1[0]),
+        qc_trimmed_dir=lambda wildcards, input: os.path.dirname(input.trimmed_qc_r1[0]),
+        logs_dir=LOGS_DIR
+    threads: config["resources"]["multiqc"]["threads"]
+    resources:
+        mem_mb=config["resources"]["multiqc"]["mem_mb"]
+    conda: "../envs/qc.yaml"
+    log: os.path.join(LOGS_DIR, "multiqc.log")
+    shell:
+        """
+        set -euo pipefail
+        mkdir -p {params.outdir}
+        multiqc {params.qc_dir} {params.qc_trimmed_dir} {params.logs_dir} \
+            --dirs --dirs-depth 1 \
+            --outdir {params.outdir} --force > {log} 2>&1
+        """
+
+############################################################
+# STEP 2 — READ TRIMMING
+############################################################
+
+rule fastp:
+    input:
+        r1=os.path.join(DATA_DIR, "{sample}_R1.fastq.gz"),
+        r2=os.path.join(DATA_DIR, "{sample}_R2.fastq.gz"),
+        check=os.path.join(RESULTS_DIR, "checks", "inputs.ok")
+    output:
+        r1=os.path.join(RESULTS_DIR, "trimmed/{sample}_R1.fastq.gz"),
+        r2=os.path.join(RESULTS_DIR, "trimmed/{sample}_R2.fastq.gz"),
+        html=os.path.join(RESULTS_DIR, "trimmed/{sample}.html"),
+        json=os.path.join(RESULTS_DIR, "trimmed/{sample}.json")
+    threads: config["resources"]["fastp"]["threads"]
+    resources:
+        mem_mb=config["resources"]["fastp"]["mem_mb"]
+    conda: "../envs/fastp.yaml"
+    log: os.path.join(LOGS_DIR, "fastp/{sample}.log")
+    benchmark: os.path.join(BENCHMARKS_DIR, "fastp/{sample}.tsv")
+    shell:
+        """
+        set -euo pipefail
+        fastp -i {input.r1} -I {input.r2} -o {output.r1} -O {output.r2} \
+            --thread {threads} --html {output.html} --json {output.json} > {log} 2>&1
+        """
+
+rule fastqc_trimmed:
+    input:
+        r1=os.path.join(RESULTS_DIR, "trimmed/{sample}_R1.fastq.gz"),
+        r2=os.path.join(RESULTS_DIR, "trimmed/{sample}_R2.fastq.gz")
+    output:
+        r1_html=os.path.join(RESULTS_DIR, "qc_trimmed/{sample}_R1_trimmed_fastqc.html"),
+        r2_html=os.path.join(RESULTS_DIR, "qc_trimmed/{sample}_R2_trimmed_fastqc.html")
+    threads: config["resources"]["fastqc"]["threads"]
+    resources:
+        mem_mb=config["resources"]["fastqc"]["mem_mb"]
+    conda: "../envs/qc.yaml"
+    log: os.path.join(LOGS_DIR, "fastqc_trimmed/{sample}.log")
+    shell:
+        """
+        set -euo pipefail
+        outdir=$(dirname {output.r1_html})
+        r1_base=$(basename {input.r1}); r1_base=${{r1_base%.fastq.gz}}
+        r2_base=$(basename {input.r2}); r2_base=${{r2_base%.fastq.gz}}
+        fastqc {input.r1} {input.r2} -o "$outdir" > {log} 2>&1
+        mv "$outdir/${{r1_base}}_fastqc.html" {output.r1_html}
+        mv "$outdir/${{r2_base}}_fastqc.html" {output.r2_html}
+        """
+
+############################################################
+# STEP 3 — HOST READ REMOVAL
+############################################################
+
+rule remove_host:
+    input:
+        r1=os.path.join(RESULTS_DIR, "trimmed/{sample}_R1.fastq.gz"),
+        r2=os.path.join(RESULTS_DIR, "trimmed/{sample}_R2.fastq.gz"),
+        idx=[f"{BT2_INDEX}.{ext}" for ext in BT2_EXTS]
+    output:
+        r1=os.path.join(RESULTS_DIR, "nohost/{sample}_R1.fastq.gz"),
+        r2=os.path.join(RESULTS_DIR, "nohost/{sample}_R2.fastq.gz")
+    threads: config["resources"]["remove_host"]["threads"]
+    resources:
+        mem_mb=config["resources"]["remove_host"]["mem_mb"]
+    conda: "../envs/taxonomy.yaml"
+    log: os.path.join(LOGS_DIR, "remove_host/{sample}.log")
+    benchmark: os.path.join(BENCHMARKS_DIR, "remove_host/{sample}.tsv")
+    params:
+        outdir=lambda wildcards, output: os.path.dirname(output.r1),
+        bt2_index=lambda wildcards, input: input.idx[0].rsplit(".", 2)[0]
+    shell:
+        """
+        set -euo pipefail
+        mkdir -p {params.outdir}
+        bowtie2 \
+          -x {params.bt2_index} \
+          -1 {input.r1} -2 {input.r2} \
+          --threads {threads} \
+          --very-sensitive-local \
+          --no-unal \
+          --un-conc-gz {params.outdir}/{wildcards.sample}_R%.fastq.gz \
+          -S /dev/null \
+          > {log} 2>&1
+        """
+
+############################################################
+# STEP 4 — TAXONOMIC PROFILING
+############################################################
+
+rule kraken2:
+    input:
+        r1=os.path.join(RESULTS_DIR, "nohost/{sample}_R1.fastq.gz"),
+        r2=os.path.join(RESULTS_DIR, "nohost/{sample}_R2.fastq.gz"),
+        db=KRAKEN_DB,
+        bracken_ready=os.path.join(REF_DIR, "kraken_db_bracken.done")
+    output:
+        report=os.path.join(RESULTS_DIR, "kraken/{sample}.report"),
+        output=os.path.join(RESULTS_DIR, "kraken/{sample}.kraken")
+    threads: config["resources"]["kraken2"]["threads"]
+    resources:
+        mem_mb=config["resources"]["kraken2"]["mem_mb"]
+    conda: "../envs/taxonomy.yaml"
+    log: os.path.join(LOGS_DIR, "kraken2/{sample}.log")
+    benchmark: os.path.join(BENCHMARKS_DIR, "kraken2/{sample}.tsv")
+    shell:
+        """
+        set -euo pipefail
+        kraken2 --db {input.db} --threads {threads} --paired {input.r1} {input.r2} \
+            --report {output.report} --output {output.output} > {log} 2>&1
+        """
+
+rule bracken:
+    input:
+        report=os.path.join(RESULTS_DIR, "kraken/{sample}.report"),
+        bracken_ready=os.path.join(REF_DIR, "kraken_db_bracken.done")
+    output:
+        os.path.join(RESULTS_DIR, "bracken/{sample}.bracken")
+    threads: config["resources"]["bracken"]["threads"]
+    resources:
+        mem_mb=config["resources"]["bracken"]["mem_mb"]
+    conda: "../envs/bracken.yaml"
+    log: os.path.join(LOGS_DIR, "bracken/{sample}.log")
+    benchmark: os.path.join(BENCHMARKS_DIR, "bracken/{sample}.tsv")
+    params:
+        kraken_db=KRAKEN_DB,
+        level=config["bracken"]["level"],
+        read_length=config["bracken"]["read_length"],
+        threshold=config["bracken"]["threshold"],
+        testing=TESTING
+    script:
+        "../scripts/run_bracken.py"
+
+############################################################
+# STEP 5 — ABUNDANCE MATRIX AGGREGATION
+############################################################
+
+rule aggregate:
+    input:
+        expand(os.path.join(RESULTS_DIR, "bracken/{sample}.bracken"), sample=SAMPLES)
+    output:
+        os.path.join(RESULTS_DIR, "bracken/abundance_matrix_species.tsv")
+    threads: config["resources"]["aggregate"]["threads"]
+    resources:
+        mem_mb=config["resources"]["aggregate"]["mem_mb"]
+    conda: "../envs/python.yaml"
+    log: os.path.join(LOGS_DIR, "aggregate.log")
+    benchmark: os.path.join(BENCHMARKS_DIR, "aggregate.tsv")
+    script:
+        "../scripts/aggregate_bracken.py"
+
+############################################################
+# STEP 6 — METAGENOMICS REPORT GENERATION
+############################################################
+
+rule metagenomics_report:
+    input:
+        os.path.join(RESULTS_DIR, "bracken/abundance_matrix_species.tsv")
+    output:
+        directory(os.path.join(RESULTS_DIR, "reports"))
+    threads: 1
+    resources:
+        mem_mb=4000
+    conda: "../envs/python.yaml"
+    log: os.path.join(LOGS_DIR, "metagenomics_report.log")
+    shell:
+        """
+        set -euo pipefail
+        python scripts/metagenomics_report.py {input} {output} > {log} 2>&1
+        """
+
+############################################################
+# STEP 7 — PIPELINE COMPLETION FLAG
+############################################################
+
+rule done:
+    input:
+        reports_dir=os.path.join(RESULTS_DIR, "reports")
+    output:
+        os.path.join(RESULTS_DIR, "pipeline_complete.txt")
+    threads: 1
+    resources:
+        mem_mb=1000
+    conda: "../envs/python.yaml"
+    log: os.path.join(LOGS_DIR, "done.log")
+    shell:
+        """
+        set -euo pipefail
+        echo "Pipeline completed successfully" > {output}
+        echo "[INFO] Completion marker written at $(date)" > {log}
+        """

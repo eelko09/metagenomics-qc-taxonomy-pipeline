@@ -1,0 +1,49 @@
+samples_tsv: tests/samples.test.tsv
+
+testing: true
+
+references:
+  human_fasta: tests/ref/test_host.fa
+  kraken_db: tests/ref/test_kraken_db
+
+qc:
+  min_length: 50
+
+kraken:
+  confidence: 0.05
+
+bracken:
+  kmer_size: 35
+  read_length: 150
+  level: S
+  threshold: 10
+
+resources:
+  fastqc:
+    threads: 2
+    mem_mb: 4000
+  fastp:
+    threads: 4
+    mem_mb: 8000
+  bowtie2_build:
+    threads: 4
+    mem_mb: 16000
+  remove_host:
+    threads: 4
+    mem_mb: 16000
+  kraken2-build:
+    threads: 1
+    mem_mb: 32000
+  kraken2:
+    threads: 8
+    mem_mb: 32000
+  bracken:
+    threads: 4
+    mem_mb: 8000
+  aggregate:
+    threads: 1
+    mem_mb: 8000
+  multiqc:
+    threads: 1
+    mem_mb: 2000
+

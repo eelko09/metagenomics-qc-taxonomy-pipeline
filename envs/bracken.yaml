@@ -1,0 +1,6 @@
+name: taxonomy
+channels:
+  - bioconda
+  - conda-forge
+dependencies:
+  - bracken=2.5

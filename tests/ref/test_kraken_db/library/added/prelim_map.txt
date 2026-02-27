@@ -1,0 +1,2 @@
+TAXID	tiny_bacteria_1|kraken:taxid|562	562
+TAXID	tiny_bacteria_2|kraken:taxid|562	562

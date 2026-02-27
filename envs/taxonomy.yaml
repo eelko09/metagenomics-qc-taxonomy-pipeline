@@ -1,0 +1,7 @@
+name: taxonomy
+channels:
+  - bioconda
+  - conda-forge
+dependencies:
+  - bowtie2=2.5.4
+  - kraken2=2.1.3
